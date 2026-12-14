@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 from typing import Sequence
@@ -87,48 +88,61 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Unknown HandsOn task: {args.task!r}", file=sys.stderr)
         return 2
 
-    from handson.evaluation import cameras as handson_cameras
+    # Ensure abc_collection_env initializes live RTX recording cameras instead of
+    # deferring to grey placeholder frames.
+    os.environ["HANDSON_ISAACLAB_DEFER_CAMERA_RENDER"] = "0"
+
+    from handson.evaluation import camera_contracts, cameras as handson_cameras
+    from handson.tasks.registry import TASKS
 
     handson_cameras.install_launcher("physx")
-    env = CONFIG_MAPPING[args.task]().get_environment(
-        policy_mode=True,
-        image_obs=True,
-        headless=args.headless,
-        randomize=args.randomize,
-    )
+    TASKS[args.task].evaluation_adapter().prepare_cameras()
+    with camera_contracts.use(args.task):
+        contract = camera_contracts.current()
+        main_hwc = contract["cameras"]["main"]["image_hwc"]
+        render_resolution = (int(main_hwc[0]), int(main_hwc[1]))
 
-    dispatcher = MainThreadDispatcher()
-    session = HandsOnSession(
-        env,
-        task=args.task,
-        seed=args.seed,
-        robot_id=args.robot_id,
-        with_depth=args.with_depth,
-        rectify_front=args.rectify_front,
-    )
-    server = build_stator_server(session, dispatcher, enable_shm=args.enable_shm)
-
-    def _handle_signal(signum: int, _frame: object) -> None:
-        del signum
-        session.request_stop()
-        dispatcher.stop()
-
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
-
-    bind = f"{args.host}:{args.port}"
-    try:
-        bound_addr = server.start(bind)
-        status = session.status()
-        print(
-            f"handson-stator-serve listening on {bound_addr} "
-            f"(task={status.task}, seed={status.seed}, prompt={status.prompt!r})",
-            flush=True,
+        env = CONFIG_MAPPING[args.task]().get_environment(
+            policy_mode=True,
+            render_mode="rgb_array",
+            render_resolution=render_resolution,
+            image_obs=True,
+            headless=args.headless,
+            randomize=args.randomize,
         )
-        dispatcher.run_forever()
-    finally:
-        server.stop(grace_s=2.0)
-        session.close()
+
+        dispatcher = MainThreadDispatcher()
+        session = HandsOnSession(
+            env,
+            task=args.task,
+            seed=args.seed,
+            robot_id=args.robot_id,
+            with_depth=args.with_depth,
+            rectify_front=args.rectify_front,
+        )
+        server = build_stator_server(session, dispatcher, enable_shm=args.enable_shm)
+
+        def _handle_signal(signum: int, _frame: object) -> None:
+            del signum
+            session.request_stop()
+            dispatcher.stop()
+
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+        bind = f"{args.host}:{args.port}"
+        try:
+            bound_addr = server.start(bind)
+            status = session.status()
+            print(
+                f"handson-stator-serve listening on {bound_addr} "
+                f"(task={status.task}, seed={status.seed}, prompt={status.prompt!r})",
+                flush=True,
+            )
+            dispatcher.run_forever()
+        finally:
+            server.stop(grace_s=2.0)
+            session.close()
     return 0
 
 

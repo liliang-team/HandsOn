@@ -225,7 +225,7 @@ class FakeHandsOnEnv:
         success = dist < 0.03
         terminated = success
         truncated = self.env_step >= 300
-        info: dict[str, Any] = {"success": success}
+        info: dict[str, Any] = {"succeed": success}
         if success:
             info["terminal_reason"] = "success"
         return self._build_obs(), float(success), terminated, truncated, info

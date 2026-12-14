@@ -41,14 +41,9 @@ from handson_stator.codec import (
     pose_to_world_matrix,
     resolve_relative_tf,
 )
-from handson_stator.depth import SENSOR_BY_ROLE, DepthCapture
+from handson_stator.depth import EVAL_ROLE_BY_VIEW, SENSOR_BY_VIEW, DepthCapture
 
 VIEW_NAMES: tuple[str, ...] = ("front", "wrist_left", "wrist_right")
-EVAL_ROLE_BY_VIEW: dict[str, str] = {
-    "front": "main",
-    "wrist_left": "wrist_left",
-    "wrist_right": "wrist_right",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +105,14 @@ class HandsOnSession:
     ) -> None:
         self._env = env
         self._native = getattr(env, "native", env)
+        self._task_spec = getattr(env, "task_spec", None)
+        self._task_adapter = (
+            self._task_spec.evaluation_adapter(
+                getattr(self._native, "paper_variant", None)
+            )
+            if self._task_spec is not None
+            else None
+        )
         self._task = task
         self._seed = seed
         self._robot_id = robot_id or f"handson_{task}"
@@ -120,7 +123,7 @@ class HandsOnSession:
         self._right_hand_joints = DEFAULT_RIGHT_HAND_JOINTS
         self._left_hand_joints = DEFAULT_LEFT_HAND_JOINTS
 
-        self._depth_capture = DepthCapture.attach(env) if with_depth else DepthCapture()
+        self._depth_capture = DepthCapture.attach(env, with_depth=with_depth)
         self._include_depth = bool(with_depth and self._depth_capture.enabled)
 
         self._last_obs: dict[str, Any] = {}
@@ -128,19 +131,31 @@ class HandsOnSession:
         self._held_target = np.zeros(EEF52_DIM, dtype=np.float32)
         self._rgb_cache: dict[str, RawImage] = {}
         self._depth_cache: dict[str, RawImage] = {}
+        self._camera_poses_opengl: dict[str, np.ndarray] = {}
         self._last_stamp = self._make_stamp()
 
         self._terminated = False
         self._truncated = False
         self._success: bool | None = None
         self._terminal_reason = ""
-        self._prompt = self._resolve_prompt({})
+        self._prompt = self._task
 
         initial_obs, info = self._env.reset(seed=seed)
         self._last_obs = dict(initial_obs)
-        self._prompt = self._resolve_prompt(info)
+        self._prompt = self._resolve_prompt(info, seed=seed)
 
-        raw_cameras = self._discover_cameras(self._last_obs)
+        initial_capture = self._depth_capture.capture_split_views()
+        if initial_capture is not None:
+            self._camera_poses_opengl = dict(initial_capture.poses_opengl)
+            initial_views = initial_capture.rgb
+        else:
+            initial_views = {
+                view: np.asarray(self._last_obs[view])
+                for view in VIEW_NAMES
+                if view in self._last_obs and self._last_obs[view] is not None
+            }
+
+        raw_cameras = self._discover_cameras(initial_views)
         self._rectifiers: dict[str, Rectifier] = {}
         exposed_cameras: list[CameraGeometry] = []
         for cam in raw_cameras:
@@ -176,7 +191,11 @@ class HandsOnSession:
             include_depth=self._include_depth,
         )
 
-        self._update_from_obs(self._last_obs, reset_held=True)
+        self._update_from_obs(
+            self._last_obs,
+            captured=initial_capture,
+            reset_held=True,
+        )
 
     def _detect_control_hz(self) -> float:
         dt = getattr(self._native, "_control_dt", None)
@@ -208,7 +227,30 @@ class HandsOnSession:
             wall_time_ns=time.time_ns(),
         )
 
-    def _resolve_prompt(self, info: Mapping[str, Any] | None) -> str:
+    def _resolve_prompt(
+        self,
+        info: Mapping[str, Any] | None,
+        *,
+        seed: int | None = None,
+    ) -> str:
+        # Goal-conditioned HandsOn tasks sample target identity on reset; bind via
+        # handson.evaluation.goals so the RUA receives the concrete target instruction.
+        if self._task_spec is not None and self._sim_step() == 0:
+            try:
+                from handson.evaluation import goals as handson_goals
+
+                bound = handson_goals.bind(
+                    self._native,
+                    self._task,
+                    seed=0 if seed is None else int(seed),
+                    paper_variant=getattr(self._native, "paper_variant", None),
+                )
+                canonical = bound.get("canonical_prompt") or bound.get("prompt")
+                if isinstance(canonical, str) and canonical.strip():
+                    return canonical.strip()
+            except Exception:
+                pass
+
         if isinstance(info, Mapping):
             for key in ("prompt", "instruction", "task_prompt"):
                 val = info.get(key)
@@ -230,7 +272,9 @@ class HandsOnSession:
                 return text.strip()
         return self._task
 
-    def _discover_cameras(self, obs: Mapping[str, Any]) -> list[CameraGeometry]:
+    def _discover_cameras(
+        self, view_arrays: Mapping[str, np.ndarray]
+    ) -> list[CameraGeometry]:
         custom = getattr(self._env, "camera_geometries", None)
         if custom is not None:
             return list(custom)
@@ -246,9 +290,9 @@ class HandsOnSession:
         native_cams = getattr(self._native, "_cameras", {}) or {}
         geoms: list[CameraGeometry] = []
         for view in VIEW_NAMES:
-            if view not in obs:
+            if view not in view_arrays:
                 continue
-            img = np.asarray(obs[view])
+            img = np.asarray(view_arrays[view])
             height, width = int(img.shape[0]), int(img.shape[1])
             eval_role = EVAL_ROLE_BY_VIEW[view]
             intrinsics = self._extract_camera_intrinsics(
@@ -283,7 +327,14 @@ class HandsOnSession:
     ) -> CameraIntrinsics:
         if contract is not None and eval_role in contract.get("cameras", {}):
             spec = contract["cameras"][eval_role]
-            k_eff = np.asarray(spec["K_effective"], dtype=np.float64)
+            contract_h, contract_w = (
+                int(spec["image_hwc"][0]),
+                int(spec["image_hwc"][1]),
+            )
+            k_eff = np.asarray(spec["K_effective"], dtype=np.float64).copy()
+            if (contract_h, contract_w) != (height, width):
+                k_eff[0, :] *= width / contract_w
+                k_eff[1, :] *= height / contract_h
             d_eff = spec.get("D_effective") or ()
             d_tuple = tuple(float(c) for c in d_eff) if len(d_eff) > 0 else ()
             dist_model = "plumb_bob" if any(abs(c) > 1e-12 for c in d_tuple) else ""
@@ -293,7 +344,7 @@ class HandsOnSession:
                 distortion_coeffs=d_tuple,
             )
 
-        sensor_key = SENSOR_BY_ROLE.get(view)
+        sensor_key = SENSOR_BY_VIEW.get(view)
         cam = native_cams.get(sensor_key) if sensor_key else None
         if (
             cam is not None
@@ -311,10 +362,13 @@ class HandsOnSession:
         if callable(custom_fn):
             return {k: np.asarray(v, dtype=np.float64) for k, v in custom_fn().items()}
 
+        if self._camera_poses_opengl:
+            return {k: v.copy() for k, v in self._camera_poses_opengl.items()}
+
         native_cams = getattr(self._native, "_cameras", {}) or {}
         uses_xyzw = bool(getattr(self._native, "_isaaclab_uses_xyzw", False))
         poses: dict[str, np.ndarray] = {}
-        for view, sensor_key in SENSOR_BY_ROLE.items():
+        for view, sensor_key in SENSOR_BY_VIEW.items():
             cam = native_cams.get(sensor_key)
             if cam is None:
                 continue
@@ -346,7 +400,13 @@ class HandsOnSession:
             frames[frame_id] = opengl_to_opencv_se3(t_opengl)
         return frames
 
-    def _update_from_obs(self, obs: Mapping[str, Any], *, reset_held: bool) -> None:
+    def _update_from_obs(
+        self,
+        obs: Mapping[str, Any],
+        *,
+        captured: Any | None = None,
+        reset_held: bool,
+    ) -> None:
         self._last_obs = dict(obs)
         state = np.asarray(obs["state"], dtype=np.float32).reshape(EEF52_DIM)
         self._latest_state = state.copy()
@@ -354,17 +414,29 @@ class HandsOnSession:
             self._held_target = state.copy()
         self._last_stamp = self._make_stamp()
 
+        if captured is not None:
+            self._camera_poses_opengl = dict(captured.poses_opengl)
+
         for view in self._cameras:
-            if view in obs and obs[view] is not None:
+            rgb: np.ndarray | None = None
+            if captured is not None and view in captured.rgb:
+                rgb = np.ascontiguousarray(captured.rgb[view], dtype=np.uint8)
+            elif view in obs and obs[view] is not None:
                 rgb = np.ascontiguousarray(obs[view], dtype=np.uint8)
+            if rgb is not None:
                 rect = self._rectifiers.get(view)
                 if rect is not None:
                     rgb = rect.remap_rgb(rgb)
                 self._rgb_cache[view] = RawImage(
                     array=rgb, stamp=self._last_stamp, encoding="rgb8"
                 )
+
             if self._include_depth:
-                depth = self._depth_capture.read(view, obs=obs)
+                depth: np.ndarray | None = None
+                if captured is not None and view in captured.depth:
+                    depth = captured.depth[view]
+                else:
+                    depth = self._depth_capture.read_fallback_depth(view, obs=obs)
                 if depth is not None:
                     rect = self._rectifiers.get(view)
                     if rect is not None:
@@ -375,6 +447,7 @@ class HandsOnSession:
 
     def _update_outcome(
         self,
+        reward: float,
         terminated: bool,
         truncated: bool,
         info: Mapping[str, Any] | None,
@@ -382,16 +455,34 @@ class HandsOnSession:
         self._terminated = bool(terminated)
         self._truncated = bool(truncated)
         if isinstance(info, Mapping):
-            if "success" in info and info["success"] is not None:
-                self._success = bool(info["success"])
-            elif "is_success" in info and info["is_success"] is not None:
-                self._success = bool(info["is_success"])
+            # Native HandsOn Isaac Lab envs report `info["succeed"]`; fall back to
+            # `success` / `is_success` for generic gym test doubles.
+            for key in ("succeed", "success", "is_success"):
+                if key in info and info[key] is not None:
+                    self._success = bool(info[key])
+                    break
             if "terminal_reason" in info and isinstance(info["terminal_reason"], str):
                 self._terminal_reason = info["terminal_reason"]
-            elif self._success is True:
-                self._terminal_reason = "success"
-            elif self._truncated:
-                self._terminal_reason = "timeout"
+            elif self._task_adapter is not None:
+                try:
+                    reason = self._task_adapter.terminal_reason(
+                        {
+                            "reward": float(reward),
+                            "terminated": bool(terminated),
+                            "truncated": bool(truncated),
+                            "info": dict(info),
+                        },
+                        env=self._native,
+                    )
+                    if reason:
+                        self._terminal_reason = str(reason)
+                except Exception:
+                    pass
+            if not self._terminal_reason:
+                if self._success is True:
+                    self._terminal_reason = "success"
+                elif self._truncated:
+                    self._terminal_reason = "timeout"
 
     def describe(self) -> EmbodimentSpec:
         return self._spec
@@ -421,6 +512,38 @@ class HandsOnSession:
         self._stop_event.clear()
         return StopOutcome("true", "succeeded")
 
+    def _step_physics_once(
+        self, action: np.ndarray
+    ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
+        """Step one 30 Hz tick, avoiding redundant per-tick native RGB renders when split-view owns capture."""
+        if self._depth_capture.has_split_view_capture and hasattr(self._env, "control"):
+            prev_img = getattr(self._native, "image_obs", False)
+            try:
+                if hasattr(self._native, "image_obs"):
+                    self._native.image_obs = False
+                _raw, reward, terminated, truncated, info = self._env.control.step(
+                    action
+                )
+                state, _ = self._env.control.state()
+                return (
+                    {"state": state},
+                    float(reward),
+                    bool(terminated),
+                    bool(truncated),
+                    dict(info or {}),
+                )
+            finally:
+                if hasattr(self._native, "image_obs"):
+                    self._native.image_obs = prev_img
+        obs, reward, terminated, truncated, info = self._env.step(action)
+        return (
+            dict(obs),
+            float(reward),
+            bool(terminated),
+            bool(truncated),
+            dict(info or {}),
+        )
+
     def _run_ticks(
         self,
         ticks: Sequence[np.ndarray],
@@ -428,20 +551,32 @@ class HandsOnSession:
         deadline_mono: float | None = None,
     ) -> ExecutionOutcome:
         self._stop_event.clear()
+        last_obs: dict[str, Any] | None = None
+        outcome = ExecutionOutcome("succeeded")
+
         for action in ticks:
             if self._stop_event.is_set():
                 self._held_target = self._latest_state.copy()
-                return ExecutionOutcome("canceled", "Stopped by Stop request")
+                outcome = ExecutionOutcome("canceled", "Stopped by Stop request")
+                break
             if deadline_mono is not None and time.monotonic() > deadline_mono:
                 self._held_target = self._latest_state.copy()
-                return ExecutionOutcome("timeout_unknown", "Move deadline exceeded")
-            obs, _reward, terminated, truncated, info = self._env.step(action)
+                outcome = ExecutionOutcome("timeout_unknown", "Move deadline exceeded")
+                break
+            obs, reward, terminated, truncated, info = self._step_physics_once(action)
             self._held_target = np.asarray(action, dtype=np.float32).copy()
-            self._update_from_obs(obs, reset_held=False)
-            self._update_outcome(terminated, truncated, info)
+            self._latest_state = np.asarray(obs["state"], dtype=np.float32).reshape(
+                EEF52_DIM
+            )
+            last_obs = obs
+            self._update_outcome(reward, terminated, truncated, info)
             if self._terminated or self._truncated:
                 break
-        return ExecutionOutcome("succeeded")
+
+        if last_obs is not None:
+            captured = self._depth_capture.capture_split_views()
+            self._update_from_obs(last_obs, captured=captured, reset_held=False)
+        return outcome
 
     def execute_move(
         self,
@@ -478,8 +613,9 @@ class HandsOnSession:
         self._truncated = False
         self._success = None
         self._terminal_reason = ""
-        self._prompt = self._resolve_prompt(info)
-        self._update_from_obs(obs, reset_held=True)
+        self._prompt = self._resolve_prompt(info, seed=effective_seed)
+        captured = self._depth_capture.capture_split_views()
+        self._update_from_obs(obs, captured=captured, reset_held=True)
         return self.status()
 
     def status(self) -> EpisodeStatus:
