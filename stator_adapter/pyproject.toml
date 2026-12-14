@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "handson-stator-adapter"
+version = "0.1.0"
+description = "Zero-ROS Stator gRPC adapter exposing TsinghuaC3I/HandsOn Isaac Sim environments to stator-agent"
+requires-python = ">=3.11"
+dependencies = [
+    "stator-server>=0.8.1,<1",
+    "numpy>=1.24,<3",
+    "scipy>=1.11,<2",
+]
+
+[project.optional-dependencies]
+rectify = ["opencv-python<4.12"]
+test = ["pytest>=8,<10", "stator-client>=0.8.1,<1"]
+
+[project.scripts]
+handson-stator-serve = "handson_stator.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

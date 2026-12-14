@@ -1,0 +1,35 @@
+# Example stator-agent BodyConfig for connecting to handson-stator-serve.
+# Launch the HandsOn Stator server first:
+#   handson-stator-serve --task t24_place_ball_in_bowl --seed 0 --port 50051 --headless
+#
+# Then pass this file to stator-agent / stator-agent-mcp.
+
+embodiment:
+  target: "127.0.0.1:50051"
+  base_frame: "world"
+  tf_timeout_s: 0.5
+  min_depth_m: 0.05
+  max_depth_m: 5.0
+
+perception:
+  # Point these to your running Plane 2 OIP v2 GPU services (or switch backend to "fake" for smoke tests).
+  depth_refiner:
+    backend: "passthrough"
+  # segmenter:
+  #   backend: "oip_grpc"
+  #   target: "127.0.0.1:50061"
+  #   model: "sam3"
+  #   shm: "auto"
+  # pose6d:
+  #   backend: "oip_grpc"
+  #   target: "127.0.0.1:50062"
+  #   register_model: "foundationpose_register"
+  #   track_model: "foundationpose_track"
+  #   shm: "auto"
+
+safety:
+  min_duration_s: 0.1
+  # Optional workspace / step limits (uncomment to enforce in stator-agent SafetyGuard):
+  # max_linear_step_m: 0.25
+  # max_angular_step_rad: 1.5
+  # max_joint_step_rad: 1.0
